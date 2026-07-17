@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Audio Station
+Comment=Manage yabridge, Windows VST plugins, Wine, and Ableton Live
+Exec=audio-station
+Icon=audio-x-generic
+Terminal=false
+Categories=AudioVideo;Audio;Settings;
+Keywords=ableton;vst;yabridge;wine;plugin;daw;
