@@ -5,6 +5,7 @@ Companion GUI for a wine-staging + yabridge + PipeWire audio production setup.
 """
 
 import datetime
+import json
 import os
 import re
 import shutil
@@ -22,6 +23,12 @@ HOME = Path.home()
 WINEPREFIX = HOME / ".wine-ableton"
 WINE_ENV = {**os.environ, "WINEPREFIX": str(WINEPREFIX), "WINEARCH": "win64"}
 SNAP_DIR = HOME / ".local" / "share" / "audio-station" / "snapshots"
+LIBS_FILE = HOME / ".local" / "share" / "audio-station" / "libraries.json"
+
+LIBRARY_TYPES = ["Samples", "MIDI", "Presets", "Kontakt", "Splice", "Other"]
+
+# Wine drive letters available for mapping (A/B are floppies, C is prefix, Z is /)
+DRIVE_LETTERS = list("DEFGHIJKLMNOPQRSTUVWXY")
 
 BRIDGE_DIRS = {
     "VST2": HOME / ".vst" / "yabridge",
@@ -82,6 +89,44 @@ def find_ableton_exe():
     return hits[0] if hits else None
 
 
+def load_libraries():
+    """Return list of library dicts: {name, path, type, drive}."""
+    if not LIBS_FILE.exists():
+        return []
+    try:
+        return json.loads(LIBS_FILE.read_text())
+    except (json.JSONDecodeError, OSError):
+        return []
+
+
+def save_libraries(libs):
+    LIBS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    LIBS_FILE.write_text(json.dumps(libs, indent=2))
+
+
+def used_drive_letters():
+    """Drive letters already mapped in the Wine prefix dosdevices."""
+    dosdevices = WINEPREFIX / "dosdevices"
+    if not dosdevices.exists():
+        return set()
+    return {p.name.upper().rstrip(":") for p in dosdevices.iterdir()
+            if len(p.name) == 2 and p.name.endswith(":")}
+
+
+def set_wine_drive(letter, target_path):
+    """Symlink a drive letter in the Wine prefix to a Linux path."""
+    dosdevices = WINEPREFIX / "dosdevices"
+    dosdevices.mkdir(parents=True, exist_ok=True)
+    link = dosdevices / f"{letter.lower()}:"
+    link.unlink(missing_ok=True)
+    link.symlink_to(target_path)
+
+
+def remove_wine_drive(letter):
+    link = WINEPREFIX / "dosdevices" / f"{letter.lower()}:"
+    link.unlink(missing_ok=True)
+
+
 def parse_wpctl_status(out):
     """Parse `wpctl status` into (sinks, sources): lists of (id, name, default)."""
     sinks, sources, section = [], [], None
@@ -131,6 +176,10 @@ class AudioStationWindow(Adw.ApplicationWindow):
         self.stack.add_titled_with_icon(
             self._build_projects(), "projects", "Projects",
             "folder-music-symbolic",
+        )
+        self.stack.add_titled_with_icon(
+            self._build_libraries(), "libraries", "Libraries",
+            "folder-documents-symbolic",
         )
         self.stack.add_titled_with_icon(
             self._build_yabridge(), "yabridge", "Yabridge",
@@ -707,6 +756,432 @@ class AudioStationWindow(Adw.ApplicationWindow):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    # ---------- libraries ----------
+
+    def _build_libraries(self):
+        page, col = self._page()
+
+        self.libs_group = self._group(
+            col, "Sample and MIDI Libraries",
+            "Registered library folders — map a Wine drive so Windows plugins "
+            "can find them without moving any files",
+        )
+        self._lib_rows = []
+
+        addg = self._group(col, "Add Library")
+        add_row = Adw.ActionRow(
+            title="Register a library folder",
+            subtitle="Choose a folder, name it, pick its type, and optionally "
+                     "assign a Wine drive letter",
+        )
+        b = Gtk.Button(label="Add…", valign=Gtk.Align.CENTER)
+        b.add_css_class("suggested-action")
+        b.connect("clicked", self._on_add_library)
+        add_row.add_suffix(b)
+        addg.add(add_row)
+
+        scan = Adw.ActionRow(
+            title="Scan for libraries",
+            subtitle="Auto-detect common library locations under ~/Music and "
+                     "the Wine prefix",
+        )
+        b = Gtk.Button(label="Scan", valign=Gtk.Align.CENTER)
+        b.connect("clicked", self._on_scan_libraries)
+        scan.add_suffix(b)
+        addg.add(scan)
+
+        self.drives_group = self._group(
+            col, "Wine Drive Mappings",
+            "Drive letters mapped in the Wine prefix — plugins use these "
+            "paths to find their libraries",
+        )
+        self._drive_rows = []
+
+        return page
+
+    def refresh_libraries(self):
+        libs = load_libraries()
+
+        def build_rows():
+            rows = []
+            if not libs:
+                rows.append(Adw.ActionRow(
+                    title="No libraries registered yet",
+                    subtitle="Add a folder above to get started",
+                ))
+                return rows
+
+            for i, lib in enumerate(libs):
+                path = Path(lib["path"])
+                exists = path.exists()
+                drive = lib.get("drive", "")
+                sub_parts = [lib.get("type", "Other")]
+                if drive:
+                    sub_parts.append(f"{drive}: → {lib['path']}")
+                else:
+                    sub_parts.append(lib["path"])
+                if not exists:
+                    sub_parts.append("⚠ path not found")
+
+                row = Adw.ActionRow(
+                    title=lib["name"],
+                    subtitle=" · ".join(sub_parts),
+                )
+
+                # size label (async-filled)
+                size_lbl = Gtk.Label(
+                    label="…", valign=Gtk.Align.CENTER
+                )
+                size_lbl.add_css_class("dim-label")
+                size_lbl.add_css_class("caption")
+                row.add_suffix(size_lbl)
+
+                if exists:
+                    self._fill_size_async(size_lbl, lib["path"])
+                else:
+                    size_lbl.set_label("missing")
+
+                # open in files
+                open_btn = Gtk.Button(
+                    icon_name="folder-open-symbolic",
+                    valign=Gtk.Align.CENTER,
+                    tooltip_text="Open in file manager",
+                )
+                open_btn.add_css_class("flat")
+                open_btn.connect("clicked", self._on_open_lib_folder, lib["path"])
+                row.add_suffix(open_btn)
+
+                # drive-map toggle
+                if drive:
+                    map_btn = Gtk.Button(
+                        label=f"{drive}:",
+                        valign=Gtk.Align.CENTER,
+                        tooltip_text="Remove Wine drive mapping",
+                    )
+                    map_btn.add_css_class("pill")
+                    map_btn.connect("clicked", self._on_unmap_drive, i)
+                else:
+                    map_btn = Gtk.Button(
+                        icon_name="network-wired-symbolic",
+                        valign=Gtk.Align.CENTER,
+                        tooltip_text="Map a Wine drive letter to this folder",
+                    )
+                    map_btn.add_css_class("flat")
+                    map_btn.connect("clicked", self._on_map_drive, i)
+                row.add_suffix(map_btn)
+
+                # remove
+                rm_btn = Gtk.Button(
+                    icon_name="user-trash-symbolic",
+                    valign=Gtk.Align.CENTER,
+                    tooltip_text="Remove from registry (does not delete files)",
+                )
+                rm_btn.add_css_class("flat")
+                rm_btn.connect("clicked", self._on_remove_library, i)
+                row.add_suffix(rm_btn)
+
+                rows.append(row)
+            return rows
+
+        self._replace_rows(self.libs_group, self._lib_rows, build_rows())
+        self._refresh_drive_rows()
+
+    def _refresh_drive_rows(self):
+        dosdevices = WINEPREFIX / "dosdevices"
+        rows = []
+        if not dosdevices.exists():
+            rows.append(Adw.ActionRow(
+                title="Wine prefix not initialized",
+            ))
+        else:
+            mappings = []
+            for p in sorted(dosdevices.iterdir()):
+                if len(p.name) == 2 and p.name.endswith(":"):
+                    letter = p.name[0].upper()
+                    target = str(p.resolve()) if p.is_symlink() else str(p)
+                    mappings.append((letter, target))
+            if not mappings:
+                rows.append(Adw.ActionRow(title="No drive mappings yet"))
+            for letter, target in mappings:
+                row = Adw.ActionRow(title=f"{letter}:", subtitle=target)
+                rows.append(row)
+        self._replace_rows(self.drives_group, self._drive_rows, rows)
+
+    def _fill_size_async(self, label, path):
+        def worker():
+            try:
+                result = subprocess.run(
+                    ["du", "-sh", "--apparent-size", path],
+                    capture_output=True, text=True, timeout=30,
+                )
+                size = result.stdout.split()[0] if result.returncode == 0 else "?"
+            except Exception:
+                size = "?"
+            GLib.idle_add(label.set_label, size)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_open_lib_folder(self, _btn, path):
+        subprocess.Popen(["xdg-open", path], start_new_session=True)
+
+    def _on_remove_library(self, _btn, index):
+        libs = load_libraries()
+        if index >= len(libs):
+            return
+        lib = libs[index]
+        drive = lib.get("drive", "")
+
+        def go():
+            if drive:
+                remove_wine_drive(drive)
+            libs.pop(index)
+            save_libraries(libs)
+            self.refresh_libraries()
+            self.toast(f"Removed {lib['name']}")
+
+        self.confirm(
+            f"Remove {lib['name']}?",
+            "This removes the registration" + (
+                f" and the {drive}: Wine drive mapping" if drive else ""
+            ) + ". The files are not deleted.",
+            "Remove", go,
+        )
+
+    def _on_map_drive(self, _btn, index):
+        libs = load_libraries()
+        if index >= len(libs):
+            return
+        lib = libs[index]
+        taken = used_drive_letters()
+
+        dialog = Adw.AlertDialog(
+            heading=f"Map Wine drive for \"{lib['name']}\"",
+            body=f"Choose a drive letter to point at:\n{lib['path']}\n\n"
+                 "Plugins that store library paths as Windows drive letters "
+                 "will use this to find the folder.",
+        )
+        box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL, spacing=6,
+            margin_top=8, margin_bottom=4,
+        )
+        combo = Gtk.DropDown()
+        available = [d for d in DRIVE_LETTERS if d not in taken]
+        if not available:
+            dialog.set_body(dialog.get_body() + "\n\n⚠ No free drive letters.")
+            dialog.add_response("cancel", "Cancel")
+            dialog.present(self)
+            return
+        model = Gtk.StringList()
+        for d in available:
+            model.append(f"{d}:")
+        combo.set_model(model)
+        box.append(combo)
+        dialog.set_extra_child(box)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("map", "Map Drive")
+        dialog.set_response_appearance("map", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("map")
+
+        def on_response(_d, response):
+            if response != "map":
+                return
+            letter = available[combo.get_selected()]
+            try:
+                set_wine_drive(letter, lib["path"])
+                libs[index]["drive"] = letter
+                save_libraries(libs)
+                self.toast(f"Mapped {letter}: → {lib['path']}")
+            except OSError as e:
+                self.toast(f"Failed: {e}")
+            self.refresh_libraries()
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
+    def _on_unmap_drive(self, _btn, index):
+        libs = load_libraries()
+        if index >= len(libs):
+            return
+        lib = libs[index]
+        drive = lib.get("drive", "")
+        if not drive:
+            return
+
+        def go():
+            remove_wine_drive(drive)
+            libs[index]["drive"] = ""
+            save_libraries(libs)
+            self.toast(f"Removed {drive}: mapping")
+            self.refresh_libraries()
+
+        self.confirm(
+            f"Remove {drive}: mapping?",
+            f"Plugins that store {drive}: paths will no longer find "
+            f"{lib['name']}.",
+            "Remove", go,
+        )
+
+    def _on_add_library(self, *_):
+        dialog = Gtk.FileDialog(title="Choose library folder")
+        dialog.select_folder(self, None, self._library_folder_chosen)
+
+    def _library_folder_chosen(self, dialog, result):
+        try:
+            gfile = dialog.select_folder_finish(result)
+        except GLib.Error:
+            return
+        path = gfile.get_path()
+        self._show_add_library_dialog(path)
+
+    def _show_add_library_dialog(self, path):
+        name = Path(path).name
+
+        dialog = Adw.AlertDialog(
+            heading="Add Library",
+            body=path,
+        )
+
+        grid = Gtk.Grid(
+            row_spacing=8, column_spacing=12,
+            margin_top=8, margin_bottom=4,
+        )
+
+        grid.attach(Gtk.Label(label="Name", xalign=0), 0, 0, 1, 1)
+        name_entry = Gtk.Entry(text=name, hexpand=True)
+        grid.attach(name_entry, 1, 0, 1, 1)
+
+        grid.attach(Gtk.Label(label="Type", xalign=0), 0, 1, 1, 1)
+        type_combo = Gtk.DropDown()
+        tmodel = Gtk.StringList()
+        for t in LIBRARY_TYPES:
+            tmodel.append(t)
+        type_combo.set_model(tmodel)
+        grid.attach(type_combo, 1, 1, 1, 1)
+
+        dialog.set_extra_child(grid)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("add", "Add")
+        dialog.set_response_appearance("add", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("add")
+
+        def on_response(_d, response):
+            if response != "add":
+                return
+            lib = {
+                "name": name_entry.get_text().strip() or name,
+                "path": path,
+                "type": LIBRARY_TYPES[type_combo.get_selected()],
+                "drive": "",
+            }
+            libs = load_libraries()
+            if any(l["path"] == path for l in libs):
+                self.toast("That folder is already registered")
+                return
+            libs.append(lib)
+            save_libraries(libs)
+            self.refresh_libraries()
+            self.toast(f"Added {lib['name']}")
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
+    def _on_scan_libraries(self, *_):
+        """Auto-detect common library locations and offer to add new ones."""
+        scan_roots = [
+            HOME / "Music",
+            HOME / "Samples",
+            HOME / "Documents" / "Samples",
+            WINEPREFIX / "drive_c" / "users" / os.environ.get("USER", ""),
+        ]
+        keywords = {
+            "samples": "Samples",
+            "sample": "Samples",
+            "midi": "MIDI",
+            "loops": "Samples",
+            "kontakt": "Kontakt",
+            "splice": "Splice",
+            "presets": "Presets",
+            "patches": "Presets",
+        }
+
+        def worker():
+            found = []
+            existing_paths = {l["path"] for l in load_libraries()}
+            for root in scan_roots:
+                if not root.exists():
+                    continue
+                try:
+                    for d in root.iterdir():
+                        if not d.is_dir() or str(d) in existing_paths:
+                            continue
+                        name_lower = d.name.lower()
+                        lib_type = next(
+                            (t for k, t in keywords.items() if k in name_lower),
+                            None,
+                        )
+                        if lib_type:
+                            found.append({
+                                "name": d.name,
+                                "path": str(d),
+                                "type": lib_type,
+                                "drive": "",
+                            })
+                except OSError:
+                    pass
+            GLib.idle_add(self._show_scan_results, found)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.toast("Scanning for libraries…")
+
+    def _show_scan_results(self, found):
+        if not found:
+            self.toast("No new libraries found")
+            return
+
+        dialog = Adw.AlertDialog(
+            heading=f"Found {len(found)} library folder(s)",
+            body="Select which to add:",
+        )
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
+                      margin_top=8, margin_bottom=4)
+        checks = []
+        for lib in found:
+            cb = Gtk.CheckButton(
+                label=f"{lib['name']} ({lib['type']}) — {lib['path']}",
+                active=True,
+            )
+            cb.set_wrap_mode = True
+            box.append(cb)
+            checks.append((cb, lib))
+
+        scroll = Gtk.ScrolledWindow(
+            min_content_height=min(len(found) * 36, 240),
+        )
+        scroll.set_child(box)
+        dialog.set_extra_child(scroll)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("add", "Add Selected")
+        dialog.set_response_appearance("add", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("add")
+
+        def on_response(_d, response):
+            if response != "add":
+                return
+            libs = load_libraries()
+            existing = {l["path"] for l in libs}
+            added = 0
+            for cb, lib in checks:
+                if cb.get_active() and lib["path"] not in existing:
+                    libs.append(lib)
+                    added += 1
+            save_libraries(libs)
+            self.refresh_libraries()
+            self.toast(f"Added {added} librar{'y' if added == 1 else 'ies'}")
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
     # ---------- yabridge ----------
 
     def _build_yabridge(self):
@@ -1017,6 +1492,7 @@ class AudioStationWindow(Adw.ApplicationWindow):
         self.refresh_dashboard()
         self.refresh_plugins()
         self.refresh_projects()
+        self.refresh_libraries()
         self.refresh_yabridge()
         self.refresh_wine()
 
