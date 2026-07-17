@@ -4,8 +4,10 @@
 Companion GUI for a wine-staging + yabridge + PipeWire audio production setup.
 """
 
+import datetime
 import os
-import shlex
+import re
+import shutil
 import subprocess
 import threading
 from pathlib import Path
@@ -19,6 +21,7 @@ from gi.repository import Adw, Gio, GLib, Gtk
 HOME = Path.home()
 WINEPREFIX = HOME / ".wine-ableton"
 WINE_ENV = {**os.environ, "WINEPREFIX": str(WINEPREFIX), "WINEARCH": "win64"}
+SNAP_DIR = HOME / ".local" / "share" / "audio-station" / "snapshots"
 
 BRIDGE_DIRS = {
     "VST2": HOME / ".vst" / "yabridge",
@@ -26,12 +29,26 @@ BRIDGE_DIRS = {
     "CLAP": HOME / ".clap" / "yabridge",
 }
 
+PROJECT_SEARCH_DIRS = [
+    HOME / "Music",
+    HOME / "Documents",
+    HOME / "Projects",
+    WINEPREFIX / "drive_c" / "users",
+]
+
 QUANTUM_PRESETS = [
     ("Auto (256 default)", 0),
     ("64 — ~1.3 ms", 64),
     ("128 — ~2.7 ms", 128),
     ("256 — ~5.3 ms", 256),
     ("512 — ~10.7 ms", 512),
+]
+
+RATE_PRESETS = [
+    ("Auto (48000 default)", 0),
+    ("44100 Hz", 44100),
+    ("48000 Hz", 48000),
+    ("96000 Hz", 96000),
 ]
 
 WINETRICKS_VERBS = [
@@ -56,10 +73,38 @@ def run(cmd, env=None, timeout=30):
         return False, "command timed out"
 
 
+def find_ableton_exe():
+    drive_c = WINEPREFIX / "drive_c"
+    if not drive_c.exists():
+        return None
+    hits = [p for p in drive_c.rglob("Ableton Live*.exe")
+            if "uninstall" not in p.name.lower()]
+    return hits[0] if hits else None
+
+
+def parse_wpctl_status(out):
+    """Parse `wpctl status` into (sinks, sources): lists of (id, name, default)."""
+    sinks, sources, section = [], [], None
+    for line in out.splitlines():
+        if "Sinks:" in line:
+            section = "sink"
+            continue
+        if "Sources:" in line:
+            section = "source"
+            continue
+        m = re.search(r"(\*)?\s*(\d+)\.\s+(.+?)(?:\s+\[vol:.*)?$", line)
+        if section and m:
+            entry = (int(m.group(2)), m.group(3).strip(), bool(m.group(1)))
+            (sinks if section == "sink" else sources).append(entry)
+        elif section and ("─" in line or not line.strip()):
+            section = None
+    return sinks, sources
+
+
 class AudioStationWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Audio Station")
-        self.set_default_size(900, 640)
+        self.set_default_size(940, 680)
 
         self.toaster = Adw.ToastOverlay()
         self.set_content(self.toaster)
@@ -84,6 +129,10 @@ class AudioStationWindow(Adw.ApplicationWindow):
             "application-x-addon-symbolic",
         )
         self.stack.add_titled_with_icon(
+            self._build_projects(), "projects", "Projects",
+            "folder-music-symbolic",
+        )
+        self.stack.add_titled_with_icon(
             self._build_yabridge(), "yabridge", "Yabridge",
             "emblem-shared-symbolic",
         )
@@ -92,7 +141,9 @@ class AudioStationWindow(Adw.ApplicationWindow):
             "application-x-executable-symbolic",
         )
 
+        self._polling = False
         self.refresh_all()
+        GLib.timeout_add_seconds(2, self._poll_stats)
 
     # ---------- helpers ----------
 
@@ -108,8 +159,21 @@ class AudioStationWindow(Adw.ApplicationWindow):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def confirm(self, heading, body, action_label, callback):
+        dialog = Adw.AlertDialog(heading=heading, body=body)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("go", action_label)
+        dialog.set_response_appearance("go", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+
+        def on_response(_d, response):
+            if response == "go":
+                callback()
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
     def _page(self):
-        """Scrollable page with a clamped column of content."""
         scroll = Gtk.ScrolledWindow(vexpand=True)
         clamp = Adw.Clamp(maximum_size=760, margin_top=18, margin_bottom=24)
         col = Gtk.Box(
@@ -127,6 +191,14 @@ class AudioStationWindow(Adw.ApplicationWindow):
         col.append(g)
         return g
 
+    def _replace_rows(self, group, old_rows, new_rows):
+        for r in old_rows:
+            group.remove(r)
+        old_rows.clear()
+        for r in new_rows:
+            group.add(r)
+            old_rows.append(r)
+
     # ---------- dashboard ----------
 
     def _build_dashboard(self):
@@ -135,8 +207,10 @@ class AudioStationWindow(Adw.ApplicationWindow):
         eng = self._group(col, "Audio Engine", "PipeWire status and latency")
         self.row_rate = Adw.ActionRow(title="Sample rate", subtitle="…")
         self.row_quantum = Adw.ActionRow(title="Buffer (quantum)", subtitle="…")
-        eng.add(self.row_rate)
-        eng.add(self.row_quantum)
+        self.row_xruns = Adw.ActionRow(title="Xruns", subtitle="…")
+        self.row_dsp = Adw.ActionRow(title="DSP load", subtitle="…")
+        for r in (self.row_rate, self.row_quantum, self.row_xruns, self.row_dsp):
+            eng.add(r)
 
         qrow = Adw.ComboRow(
             title="Force buffer size",
@@ -151,6 +225,28 @@ class AudioStationWindow(Adw.ApplicationWindow):
         eng.add(qrow)
         self.quantum_row = qrow
 
+        dev = self._group(col, "Devices")
+        self.sink_row = Adw.ComboRow(title="Output device")
+        self.sink_row.connect("notify::selected", self._on_sink_selected)
+        self.source_row = Adw.ComboRow(title="Input device")
+        self.source_row.connect("notify::selected", self._on_source_selected)
+        self._devices_ready = False
+        self._sink_ids, self._source_ids = [], []
+        dev.add(self.sink_row)
+        dev.add(self.source_row)
+
+        rrow = Adw.ComboRow(
+            title="Force sample rate",
+            subtitle="44.1 k for older projects, 48 k default",
+        )
+        rmodel = Gtk.StringList()
+        for label, _ in RATE_PRESETS:
+            rmodel.append(label)
+        rrow.set_model(rmodel)
+        rrow.connect("notify::selected", self._on_rate_selected)
+        self._rate_ready = False
+        dev.add(rrow)
+
         sysg = self._group(col, "System")
         self.row_gov = Adw.ActionRow(title="CPU governor", subtitle="…")
         self.row_groups = Adw.ActionRow(title="Realtime groups", subtitle="…")
@@ -160,7 +256,7 @@ class AudioStationWindow(Adw.ApplicationWindow):
         quick = self._group(col, "Quick Actions")
         launch = Adw.ActionRow(
             title="Launch Ableton Live",
-            subtitle="Runs the ~/.local/bin/ableton launcher",
+            subtitle="Runs Ableton in the Wine prefix",
         )
         b = Gtk.Button(label="Launch", valign=Gtk.Align.CENTER)
         b.add_css_class("suggested-action")
@@ -168,15 +264,24 @@ class AudioStationWindow(Adw.ApplicationWindow):
         launch.add_suffix(b)
         quick.add(launch)
 
+        rescue = Adw.ActionRow(
+            title="Rescue stuck plugins",
+            subtitle="Kill hung yabridge-host processes without touching "
+                     "the rest of the session",
+        )
+        b = Gtk.Button(label="Rescue", valign=Gtk.Align.CENTER)
+        b.add_css_class("destructive-action")
+        b.connect("clicked", self._on_rescue_hosts)
+        rescue.add_suffix(b)
+        quick.add(rescue)
+
         patch = Adw.ActionRow(
             title="Patchbay", subtitle="Open qpwgraph to route audio"
         )
         b = Gtk.Button(label="Open", valign=Gtk.Align.CENTER)
         b.connect(
             "clicked",
-            lambda *_: subprocess.Popen(
-                ["qpwgraph"], start_new_session=True
-            ),
+            lambda *_: subprocess.Popen(["qpwgraph"], start_new_session=True),
         )
         patch.add_suffix(b)
         quick.add(patch)
@@ -189,12 +294,55 @@ class AudioStationWindow(Adw.ApplicationWindow):
 
         return page
 
+    def _poll_stats(self):
+        """Poll pw-top for cumulative xruns and worst-node DSP load."""
+        if self._polling:
+            return True
+        self._polling = True
+
+        def worker():
+            ok, out = run(["pw-top", "-b", "-n", "2"], timeout=15)
+            xruns, load = 0, 0.0
+            if ok:
+                lines = out.splitlines()
+                headers = [
+                    i for i, l in enumerate(lines)
+                    if "ID" in l and "QUANT" in l and "ERR" in l
+                ]
+                data = lines[headers[-1] + 1:] if headers else []
+                for l in data:
+                    t = l.split()
+                    if len(t) >= 9 and t[1].isdigit():
+                        try:
+                            xruns += int(t[8])
+                        except ValueError:
+                            pass
+                        try:
+                            load = max(load, float(t[7]))
+                        except ValueError:
+                            pass
+            GLib.idle_add(self._update_stats, ok, xruns, load)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def _update_stats(self, ok, xruns, load):
+        self._polling = False
+        if not ok:
+            self.row_xruns.set_subtitle("pw-top unavailable")
+            self.row_dsp.set_subtitle("pw-top unavailable")
+            return
+        self.row_xruns.set_subtitle(
+            f"{xruns} total" + ("" if xruns == 0 else " — buffer may be too small")
+        )
+        pct = load * 100
+        warn = "" if pct < 70 else " — running hot"
+        self.row_dsp.set_subtitle(f"{pct:.0f}% of quantum (worst node){warn}")
+
     def _on_quantum_selected(self, row, _pspec):
         if not self._quantum_ready:
             return
         _, value = QUANTUM_PRESETS[row.get_selected()]
-        cmd = ["pw-metadata", "-n", "settings", "0", "clock.force-quantum",
-               str(value)]
 
         def done(ok, out):
             if ok:
@@ -206,14 +354,60 @@ class AudioStationWindow(Adw.ApplicationWindow):
             else:
                 self.toast(f"Failed: {out}")
 
-        self.run_async(cmd, done)
+        self.run_async(
+            ["pw-metadata", "-n", "settings", "0", "clock.force-quantum",
+             str(value)], done,
+        )
+
+    def _on_rate_selected(self, row, _pspec):
+        if not self._rate_ready:
+            return
+        _, value = RATE_PRESETS[row.get_selected()]
+
+        def done(ok, out):
+            if ok:
+                self.toast(
+                    "Sample rate reset to default" if value == 0
+                    else f"Sample rate forced to {value} Hz"
+                )
+                self.refresh_dashboard()
+            else:
+                self.toast(f"Failed: {out}")
+
+        self.run_async(
+            ["pw-metadata", "-n", "settings", "0", "clock.force-rate",
+             str(value)], done,
+        )
+
+    def _on_sink_selected(self, row, _pspec):
+        self._set_default_device(row, self._sink_ids, "output")
+
+    def _on_source_selected(self, row, _pspec):
+        self._set_default_device(row, self._source_ids, "input")
+
+    def _set_default_device(self, row, ids, kind):
+        if not self._devices_ready:
+            return
+        idx = row.get_selected()
+        if idx < 0 or idx >= len(ids):
+            return
+
+        def done(ok, out):
+            self.toast(f"Default {kind} changed" if ok else f"Failed: {out}")
+
+        self.run_async(["wpctl", "set-default", str(ids[idx])], done)
+
+    def _on_rescue_hosts(self, *_):
+        def done(ok, out):
+            self.toast(
+                "Killed stuck yabridge hosts" if ok
+                else "No yabridge-host processes running"
+            )
+
+        self.run_async(["pkill", "-f", "yabridge-host"], done)
 
     def _on_launch_ableton(self, *_):
-        exe = None
-        drive_c = WINEPREFIX / "drive_c"
-        if drive_c.exists():
-            hits = list(drive_c.rglob("Ableton Live*.exe"))
-            exe = hits[0] if hits else None
+        exe = find_ableton_exe()
         if exe is None:
             self.toast("Ableton not installed yet — use the Wine / Ableton tab")
             return
@@ -224,43 +418,48 @@ class AudioStationWindow(Adw.ApplicationWindow):
 
     def refresh_dashboard(self):
         def done(ok, out):
-            rate, quantum, forced = "unknown", "unknown", None
+            forced_q = forced_r = None
             for line in out.splitlines():
-                if "clock.rate" in line and "value" in line:
-                    rate = line.split("value:'")[-1].split("'")[0]
                 if "clock.force-quantum" in line and "value" in line:
                     v = line.split("value:'")[-1].split("'")[0]
                     if v not in ("0", ""):
-                        forced = v
-            self.row_rate.set_subtitle(f"{rate} Hz" if rate != "unknown" else rate)
+                        forced_q = v
+                if "clock.force-rate" in line and "value" in line:
+                    v = line.split("value:'")[-1].split("'")[0]
+                    if v not in ("0", ""):
+                        forced_r = v
+            rate, quantum = "48000", "256"
             ok2, out2 = run(["pw-cli", "info", "0"])
             if ok2:
                 for line in out2.splitlines():
                     if "default.clock.rate" in line:
                         rate = line.split('"')[-2]
-                        self.row_rate.set_subtitle(f"{rate} Hz")
-                    if "default.clock.quantum " in line or \
-                       "default.clock.quantum\t" in line or \
-                       'default.clock.quantum"' in line:
+                    elif "default.clock.quantum " in line or \
+                            'default.clock.quantum"' in line:
                         quantum = line.split('"')[-2]
-            shown = forced or quantum
+            shown_r = forced_r or rate
+            shown_q = forced_q or quantum
+            self.row_rate.set_subtitle(
+                f"{shown_r} Hz" + (" — forced" if forced_r else "")
+            )
             try:
-                ms = int(shown) / int(rate) * 1000
-                sub = f"{shown} samples (~{ms:.1f} ms)"
+                ms = int(shown_q) / int(shown_r) * 1000
+                sub = f"{shown_q} samples (~{ms:.1f} ms)"
             except (ValueError, ZeroDivisionError):
-                sub = str(shown)
-            if forced:
+                sub = str(shown_q)
+            if forced_q:
                 sub += " — forced"
             self.row_quantum.set_subtitle(sub)
             self._quantum_ready = True
+            self._rate_ready = True
 
         self.run_async(["pw-metadata", "-n", "settings", "0"], done)
 
         gov_path = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
         gov = gov_path.read_text().strip() if gov_path.exists() else "unknown"
-        self.row_gov.set_subtitle(gov)
-        if gov != "performance":
-            self.row_gov.set_subtitle(f"{gov} — consider 'performance'")
+        self.row_gov.set_subtitle(
+            gov if gov == "performance" else f"{gov} — consider 'performance'"
+        )
 
         ok, out = run(["id", "-nG"])
         groups = out.split() if ok else []
@@ -270,6 +469,41 @@ class AudioStationWindow(Adw.ApplicationWindow):
         if missing:
             sub += f"  (missing: {', '.join(missing)} — log out/in?)"
         self.row_groups.set_subtitle(sub)
+
+        self.refresh_devices()
+
+    def refresh_devices(self):
+        def done(ok, out):
+            if not ok:
+                return
+            sinks, sources = parse_wpctl_status(out)
+            self._devices_ready = False
+
+            self._sink_ids = [i for i, _, _ in sinks]
+            model = Gtk.StringList()
+            sel = 0
+            for n, (_, name, default) in enumerate(sinks):
+                model.append(name)
+                if default:
+                    sel = n
+            self.sink_row.set_model(model)
+            if sinks:
+                self.sink_row.set_selected(sel)
+
+            self._source_ids = [i for i, _, _ in sources]
+            model = Gtk.StringList()
+            sel = 0
+            for n, (_, name, default) in enumerate(sources):
+                model.append(name)
+                if default:
+                    sel = n
+            self.source_row.set_model(model)
+            if sources:
+                self.source_row.set_selected(sel)
+
+            self._devices_ready = True
+
+        self.run_async(["wpctl", "status"], done)
 
     # ---------- plugins ----------
 
@@ -313,35 +547,26 @@ class AudioStationWindow(Adw.ApplicationWindow):
         return page
 
     def refresh_plugins(self):
-        for r in self._bridged_rows:
-            self.bridged_group.remove(r)
-        self._bridged_rows.clear()
-
         found = []
         for fmt, d in BRIDGE_DIRS.items():
             if not d.exists():
                 continue
             for p in sorted(d.iterdir()):
                 found.append((p.stem, fmt))
+        rows = []
         if not found:
-            row = Adw.ActionRow(
+            rows.append(Adw.ActionRow(
                 title="No bridged plugins yet",
                 subtitle="Install a Windows plugin, then Sync",
-            )
-            self.bridged_group.add(row)
-            self._bridged_rows.append(row)
+            ))
         for name, fmt in found:
             row = Adw.ActionRow(title=name)
             badge = Gtk.Label(label=fmt, valign=Gtk.Align.CENTER)
             badge.add_css_class("caption")
             badge.add_css_class("dim-label")
             row.add_suffix(badge)
-            self.bridged_group.add(row)
-            self._bridged_rows.append(row)
-
-        for r in self._unbridged_rows:
-            self.unbridged_group.remove(r)
-        self._unbridged_rows.clear()
+            rows.append(row)
+        self._replace_rows(self.bridged_group, self._bridged_rows, rows)
 
         raw = []
         pf = WINEPREFIX / "drive_c" / "Program Files"
@@ -356,14 +581,12 @@ class AudioStationWindow(Adw.ApplicationWindow):
             for p in sorted(d.rglob("*")):
                 if p.suffix.lower() in (".dll", ".vst3", ".clap") and p.is_file():
                     raw.append((p.stem, fmt))
+        rows = []
         if not raw:
-            row = Adw.ActionRow(title="No Windows plugin files in prefix")
-            self.unbridged_group.add(row)
-            self._unbridged_rows.append(row)
+            rows.append(Adw.ActionRow(title="No Windows plugin files in prefix"))
         for name, fmt in raw[:100]:
-            row = Adw.ActionRow(title=name, subtitle=fmt)
-            self.unbridged_group.add(row)
-            self._unbridged_rows.append(row)
+            rows.append(Adw.ActionRow(title=name, subtitle=fmt))
+        self._replace_rows(self.unbridged_group, self._unbridged_rows, rows)
 
     def _on_sync(self, btn):
         btn.set_sensitive(False)
@@ -381,7 +604,7 @@ class AudioStationWindow(Adw.ApplicationWindow):
     def _on_install_plugin(self, *_):
         dialog = Gtk.FileDialog(title="Choose plugin installer")
         f = Gtk.FileFilter()
-        f.set_name("Windows executables")
+        f.set_name("Windows installers")
         f.add_pattern("*.exe")
         f.add_pattern("*.msi")
         filters = Gio.ListStore.new(Gtk.FileFilter)
@@ -407,6 +630,83 @@ class AudioStationWindow(Adw.ApplicationWindow):
 
         self.run_async(cmd, done, env=WINE_ENV, timeout=3600)
 
+    # ---------- projects ----------
+
+    def _build_projects(self):
+        page, col = self._page()
+
+        self.projects_group = self._group(
+            col, "Recent Ableton Projects",
+            "Newest first — searched in Music, Documents, Projects, and the "
+            "Wine prefix (Ableton backup copies excluded)",
+        )
+        self._project_rows = []
+
+        b = Gtk.Button(
+            icon_name="view-refresh-symbolic", valign=Gtk.Align.CENTER
+        )
+        b.add_css_class("flat")
+        b.connect("clicked", lambda *_: self.refresh_projects())
+        self.projects_group.set_header_suffix(b)
+
+        return page
+
+    def refresh_projects(self):
+        def worker():
+            results = []
+            for d in PROJECT_SEARCH_DIRS:
+                if not d.exists():
+                    continue
+                try:
+                    for p in d.rglob("*.als"):
+                        if "Backup" in p.parts:
+                            continue
+                        try:
+                            results.append((p.stat().st_mtime, p))
+                        except OSError:
+                            pass
+                except OSError:
+                    pass
+            results.sort(reverse=True)
+            GLib.idle_add(self._show_projects, results[:30])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_projects(self, results):
+        rows = []
+        if not results:
+            rows.append(Adw.ActionRow(
+                title="No projects found",
+                subtitle="Save an Ableton Live set (.als) and refresh",
+            ))
+        for mtime, p in results:
+            when = datetime.datetime.fromtimestamp(mtime).strftime(
+                "%Y-%m-%d %H:%M"
+            )
+            row = Adw.ActionRow(title=p.stem, subtitle=f"{when} — {p.parent}")
+            b = Gtk.Button(label="Open", valign=Gtk.Align.CENTER)
+            b.add_css_class("suggested-action")
+            b.connect("clicked", self._on_open_project, str(p))
+            row.add_suffix(b)
+            rows.append(row)
+        self._replace_rows(self.projects_group, self._project_rows, rows)
+
+    def _on_open_project(self, _btn, path):
+        exe = find_ableton_exe()
+        if exe is None:
+            self.toast("Ableton not installed yet — use the Wine / Ableton tab")
+            return
+
+        def worker():
+            ok, wpath = run(["winepath", "-w", path], env=WINE_ENV)
+            args = [wpath] if ok and wpath else []
+            subprocess.Popen(
+                ["wine", str(exe)] + args, env=WINE_ENV, start_new_session=True
+            )
+            GLib.idle_add(self.toast, f"Opening {Path(path).name} in Ableton…")
+
+        threading.Thread(target=worker, daemon=True).start()
+
     # ---------- yabridge ----------
 
     def _build_yabridge(self):
@@ -418,8 +718,7 @@ class AudioStationWindow(Adw.ApplicationWindow):
             margin_top=6, margin_bottom=6, margin_start=6, margin_end=6,
         )
         self.yab_status.add_css_class("monospace")
-        frame = Gtk.Frame(child=self.yab_status)
-        st.add(frame)
+        st.add(Gtk.Frame(child=self.yab_status))
 
         self.dirs_group = self._group(
             col, "Managed Plugin Directories",
@@ -446,14 +745,10 @@ class AudioStationWindow(Adw.ApplicationWindow):
         self.run_async(["yabridgectl", "status"], st_done)
 
         def ls_done(ok, out):
-            for r in self._dir_rows:
-                self.dirs_group.remove(r)
-            self._dir_rows.clear()
             dirs = [l.strip() for l in out.splitlines() if l.strip()] if ok else []
+            rows = []
             if not dirs:
-                row = Adw.ActionRow(title="No directories registered")
-                self.dirs_group.add(row)
-                self._dir_rows.append(row)
+                rows.append(Adw.ActionRow(title="No directories registered"))
             for d in dirs:
                 row = Adw.ActionRow(title=d)
                 rm = Gtk.Button(
@@ -462,8 +757,8 @@ class AudioStationWindow(Adw.ApplicationWindow):
                 rm.add_css_class("flat")
                 rm.connect("clicked", self._on_rm_dir, d)
                 row.add_suffix(rm)
-                self.dirs_group.add(row)
-                self._dir_rows.append(row)
+                rows.append(row)
+            self._replace_rows(self.dirs_group, self._dir_rows, rows)
 
         self.run_async(["yabridgectl", "list"], ls_done)
 
@@ -532,33 +827,142 @@ class AudioStationWindow(Adw.ApplicationWindow):
         kill.add_suffix(b)
         wg.add(kill)
 
+        snapg = self._group(
+            col, "Prefix Snapshots",
+            "Zstd-compressed backups of the whole Wine prefix — take one "
+            "before installing anything sketchy",
+        )
+        take = Adw.ActionRow(
+            title="Take snapshot now",
+            subtitle="Can take a few minutes for a large prefix",
+        )
+        self.snap_btn = Gtk.Button(label="Snapshot", valign=Gtk.Align.CENTER)
+        self.snap_btn.add_css_class("suggested-action")
+        self.snap_btn.connect("clicked", self._on_snapshot)
+        take.add_suffix(self.snap_btn)
+        snapg.add(take)
+        self.snap_group = snapg
+        self._snap_rows = []
+
         tg = self._group(
             col, "Winetricks Components",
             "Windows runtime pieces some plugins and Ableton need",
         )
-        self._trick_btns = {}
         for verb, desc in WINETRICKS_VERBS:
             row = Adw.ActionRow(title=verb, subtitle=desc)
             b = Gtk.Button(label="Install", valign=Gtk.Align.CENTER)
             b.connect("clicked", self._on_winetrick, verb)
-            self._trick_btns[verb] = b
             row.add_suffix(b)
             tg.add(row)
 
         return page
 
     def refresh_wine(self):
-        drive_c = WINEPREFIX / "drive_c"
-        exe = None
-        if drive_c.exists():
-            hits = list(drive_c.rglob("Ableton Live*.exe"))
-            exe = hits[0] if hits else None
+        exe = find_ableton_exe()
         if exe:
             self.ableton_row.set_subtitle(f"Installed — {exe.parent.name}")
-        elif drive_c.exists():
+        elif (WINEPREFIX / "drive_c").exists():
             self.ableton_row.set_subtitle("Prefix ready, Ableton not installed")
         else:
             self.ableton_row.set_subtitle("Wine prefix not initialized")
+
+        self.refresh_snapshots()
+
+    def refresh_snapshots(self):
+        snaps = sorted(SNAP_DIR.glob("*.tar.zst"), reverse=True) \
+            if SNAP_DIR.exists() else []
+        rows = []
+        if not snaps:
+            rows.append(Adw.ActionRow(title="No snapshots yet"))
+        for s in snaps:
+            stat = s.stat()
+            when = datetime.datetime.fromtimestamp(stat.st_mtime).strftime(
+                "%Y-%m-%d %H:%M"
+            )
+            size = stat.st_size / 1024 ** 3
+            row = Adw.ActionRow(title=s.stem, subtitle=f"{when} — {size:.2f} GiB")
+            rb = Gtk.Button(label="Restore", valign=Gtk.Align.CENTER)
+            rb.add_css_class("destructive-action")
+            rb.connect("clicked", self._on_restore_snapshot, str(s))
+            row.add_suffix(rb)
+            db = Gtk.Button(
+                icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER
+            )
+            db.add_css_class("flat")
+            db.connect("clicked", self._on_delete_snapshot, str(s))
+            row.add_suffix(db)
+            rows.append(row)
+        self._replace_rows(self.snap_group, self._snap_rows, rows)
+
+    def _on_snapshot(self, btn):
+        if not WINEPREFIX.exists():
+            self.toast("No Wine prefix to snapshot")
+            return
+        SNAP_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        target = SNAP_DIR / f"prefix-{stamp}.tar.zst"
+        btn.set_sensitive(False)
+        btn.set_label("Snapshotting…")
+        self.toast("Taking snapshot — this can take a few minutes")
+
+        def done(ok, out):
+            btn.set_sensitive(True)
+            btn.set_label("Snapshot")
+            if ok:
+                self.toast(f"Snapshot saved: {target.name}")
+            else:
+                target.unlink(missing_ok=True)
+                self.toast(
+                    f"Snapshot failed: {out.splitlines()[-1] if out else '?'}"
+                )
+            self.refresh_snapshots()
+
+        self.run_async(
+            ["tar", "--zstd", "-cf", str(target), "-C", str(HOME),
+             WINEPREFIX.name], done, timeout=3600,
+        )
+
+    def _on_restore_snapshot(self, _btn, snap):
+        name = Path(snap).name
+
+        def go():
+            self.toast("Restoring snapshot — Wine processes will be killed")
+
+            def worker():
+                run(["wineserver", "-k"], env=WINE_ENV, timeout=60)
+                shutil.rmtree(WINEPREFIX, ignore_errors=True)
+                ok, out = run(
+                    ["tar", "--zstd", "-xf", snap, "-C", str(HOME)],
+                    timeout=3600,
+                )
+                GLib.idle_add(self._restore_done, ok, out)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        self.confirm(
+            "Restore snapshot?",
+            f"This deletes the current Wine prefix and replaces it with "
+            f"{name}. Anything installed since that snapshot will be lost.",
+            "Restore", go,
+        )
+
+    def _restore_done(self, ok, out):
+        self.toast("Prefix restored" if ok else f"Restore failed: {out}")
+        self.refresh_wine()
+        self.refresh_plugins()
+
+    def _on_delete_snapshot(self, _btn, snap):
+        name = Path(snap).name
+
+        def go():
+            Path(snap).unlink(missing_ok=True)
+            self.toast(f"Deleted {name}")
+            self.refresh_snapshots()
+
+        self.confirm(
+            "Delete snapshot?", f"{name} will be permanently deleted.",
+            "Delete", go,
+        )
 
     def _on_install_ableton(self, *_):
         dialog = Gtk.FileDialog(title="Choose Ableton installer")
@@ -612,6 +1016,7 @@ class AudioStationWindow(Adw.ApplicationWindow):
     def refresh_all(self):
         self.refresh_dashboard()
         self.refresh_plugins()
+        self.refresh_projects()
         self.refresh_yabridge()
         self.refresh_wine()
 
